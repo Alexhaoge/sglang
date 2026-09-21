@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.utils import (
         EmbeddingBatchResult,
         GenerationBatchResult,
+        StreamGuardResult,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -190,6 +192,11 @@ def _rows_to_lists(rows: List[Union[torch.Tensor, list]]) -> List[list]:
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerBatchResultProcessor:
     is_generation: bool
+    # Qwen3Guard-Stream: classification-only architecture, no decode loop.
+    is_stream_guard: bool = False
+    # The Scheduler's live dict, shared by reference so resumable requests
+    # stay reachable across calls.
+    stream_queue: Optional[Dict[str, Req]] = None
     model_config: ModelConfig
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     tree_cache: BasePrefixCache
@@ -413,10 +420,14 @@ class SchedulerBatchResultProcessor:
         stream_reqs: List[Req],
         kv_ops: List[Callable[[], None]],
         skip_stream_req: Optional[Req],
+        result: Optional["StreamGuardResult"] = None,
     ) -> None:
         stream_then_release(
             stream=lambda: self.output_streamer.stream_output(
-                stream_reqs, batch.return_logprob, skip_stream_req
+                stream_reqs,
+                batch.return_logprob,
+                skip_stream_req,
+                result=result,
             ),
             reqs=stream_reqs,
             release_ops=kv_ops,
@@ -426,7 +437,7 @@ class SchedulerBatchResultProcessor:
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
-        result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        result: Union[GenerationBatchResult, EmbeddingBatchResult, StreamGuardResult],
     ):
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
@@ -645,6 +656,32 @@ class SchedulerBatchResultProcessor:
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+        elif self.is_stream_guard:
+            # Qwen3Guard-Stream: the classification logits are the output; no
+            # token is ever sampled, so a dummy token closes the request after
+            # one forward pass.
+            for i, req in enumerate(batch.reqs):
+                if not still_in_batch_rows[i]:
+                    continue
+                req.time_stats.set_prefill_finished_time()
+                req.output_ids.append(0)
+                req.update_finish_state()
+
+                if req.resumable and req.finished_reason is not None:
+                    # A resumable stream is paused, not done: its KV, tree lock
+                    # and req-pool row must survive until the next call with the
+                    # same rid re-admits this very Req object.
+                    kv_ops.append(partial(self._park_guard_stream, req))
+                elif req.finished():
+                    kv_ops.append(
+                        partial(self.request_retirer.release, req, checkpoint=True)
+                    )
+                    req.time_stats.set_completion_time()
+                else:
+                    kv_ops.append(partial(self._park_guard_stream, req))
+                if not req.resumable and self.stream_queue is not None:
+                    self.stream_queue.pop(req.rid, None)
+
         else:  # embedding or reward model
             if result.copy_done is not None:
                 result.copy_done.synchronize()
@@ -713,6 +750,7 @@ class SchedulerBatchResultProcessor:
                 self._reqs_still_in_batch(batch, still_in_batch_rows),
                 kv_ops,
                 skip_stream_req,
+                result=result if self.is_stream_guard else None,
             )
 
         can_run_cuda_graph = result.can_run_cuda_graph

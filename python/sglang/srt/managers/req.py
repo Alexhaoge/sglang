@@ -371,6 +371,9 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        # Qwen3Guard-Stream: keep this rid's state alive so a later call with the
+        # same rid continues the sequence instead of starting a new one.
+        resumable: Optional[bool] = False,
         *,
         bidir_prefix_len: int = -1,
     ):
@@ -768,6 +771,10 @@ class Req(ReqDllmMixin):
         # first prefill batch; the cached-prefix early-send never goes past it.
         self.early_send_prefix_end: Optional[int] = None
         self.metadata_buffer_index: int = -1
+        # Qwen3Guard-Stream: this request will be resumed with more tokens.
+        self.resumable: bool = resumable
+        # Number of trailing tokens whose labels the caller wants back.
+        self.return_logprob_len: Optional[int] = None
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
@@ -1238,6 +1245,14 @@ class Req(ReqDllmMixin):
             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
+        # Qwen3Guard-Stream, for the same reason as logprob_start_len above: a
+        # classification head only runs on tokens computed in this forward
+        # pass, so KV for a cached prefix is reusable but head outputs are not.
+        # The match must therefore stop before the tokens this call wants
+        # labels for -- otherwise they are never recomputed and their labels
+        # do not exist.
+        if self.return_logprob_len is not None:
+            max_prefix_len = min(max_prefix_len, input_len - self.return_logprob_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
