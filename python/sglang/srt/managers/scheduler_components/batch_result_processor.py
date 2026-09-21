@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Dict,
     List,
     Optional,
     Tuple,
@@ -18,6 +19,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -26,7 +28,11 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    FINISH_MATCHED_TOKEN,
+)
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
@@ -75,6 +81,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.utils import (
         EmbeddingBatchResult,
         GenerationBatchResult,
+        StreamGuardResult,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -152,6 +159,11 @@ def _rows_to_lists(rows: List[torch.Tensor]) -> List[list]:
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerBatchResultProcessor:
     is_generation: bool
+    # Qwen3Guard-Stream: classification-only architecture, no decode loop.
+    is_stream_guard: bool = False
+    # The Scheduler's live dict, shared by reference so resumable requests
+    # stay reachable across calls.
+    stream_queue: Optional[Dict[str, Req]] = None
     disaggregation_mode: DisaggregationMode
     model_config: ModelConfig
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
@@ -353,12 +365,72 @@ class SchedulerBatchResultProcessor:
             if row_still_in_batch
         ]
 
+    def _park_guard_stream(self, req: Req) -> None:
+        """Pause a resumable Qwen3Guard-Stream call at the end of its pass.
+
+        A paused stream is not done: the next call with the same rid re-sends the
+        whole conversation plus the tokens produced since, and must find this
+        stream's KV, tree lock and req-pool row still in place. So this is the
+        chunked-prefill treatment, not the release treatment:
+
+        * leave the owner list -- a parked stream is neither queued nor running,
+          and the idle leak invariant skips this architecture (see
+          ``Scheduler.init_invariant_checker``);
+        * drop the per-call finish state while the tree takes the insert, so it
+          sees an unfinished checkpoint instead of a final one (a finished
+          request's insert hands its component state to the tree and frees the
+          rest). ``_flush_prefill`` streams *after* the queued KV calls on this
+          tree, so the finish state is put back for the streamer;
+        * release the trailing partial page the tree could not take.  A chunked
+          prefill keeps that page in the row and lets the next chunk of the same
+          prefill reuse it through ``req.prefix_indices``, but a resumed call
+          re-enters ``init_next_round_input``, which overwrites ``prefix_indices``
+          from ``match_prefix`` -- so the tail is orphaned and nothing ever frees
+          it.  At page size 128 that is up to a page per call; the next call
+          re-prefills those tokens either way, so freeing costs no extra compute.
+        """
+        self.request_retirer.settle_output(req)
+
+        finished_reason = req.finished_reason
+        finished_len = req.finished_len
+        finished_output = req.finished_output
+        req.finished_reason = None
+        req.finished_len = None
+        req.finished_output = None
+        try:
+            # The dummy output token makes the fill-id array lag output_ids; the
+            # tree keys the insert by token id, so rebuild it first (this is what
+            # release_kv_cache does before its own checkpoint).
+            req.refresh_fill_ids()
+            self.tree_cache.checkpoint(req, up_to=req.extend_end)
+            req.prefix_len = req.extend_end
+
+            protected = req.kv.cache_protected_len
+            if req.kv.kv_allocated_len > protected:
+                # ``protected`` is page-aligned (it is the length of the
+                # tree-owned prefix), so this never frees a page the tree owns.
+                self.tree_cache.free_kv_row(
+                    req.kv,
+                    [(protected, req.kv.kv_allocated_len)],
+                    rotation_base=req.kv_rotation_base,
+                )
+                # truncate() clamps the allocated, committed and window lengths
+                # together; setting kv_allocated_len alone would leave the record
+                # claiming KV past the page we just freed.
+                req.kv.truncate(protected)
+        finally:
+            # The streamer still has to see this call as finished.
+            req.finished_reason = finished_reason
+            req.finished_len = finished_len
+            req.finished_output = finished_output
+
     def _flush_prefill(
         self,
         batch: ScheduleBatch,
         stream_reqs: List[Req],
         kv_ops: List[Callable[[], None]],
         skip_stream_req: Optional[Req],
+        result: Optional["StreamGuardResult"] = None,
     ) -> None:
         """Run a prefill batch's queued KV calls in order, end the free group, then
         send the outputs of ``stream_reqs``, the requests still in the batch.
@@ -373,13 +445,13 @@ class SchedulerBatchResultProcessor:
             op()
         self.token_to_kv_pool_allocator.free_group_end()
         self.output_streamer.stream_output(
-            stream_reqs, batch.return_logprob, skip_stream_req
+            stream_reqs, batch.return_logprob, skip_stream_req, result=result
         )
 
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
-        result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        result: Union[GenerationBatchResult, EmbeddingBatchResult, StreamGuardResult],
     ):
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
@@ -593,6 +665,61 @@ class SchedulerBatchResultProcessor:
 
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
+        elif self.is_stream_guard:
+            # Qwen3Guard-Stream: the classification logits are the output; no
+            # token is ever sampled, so a dummy token closes the request after
+            # one forward pass.
+            for i, req in enumerate(batch.reqs):
+                if not still_in_batch_rows[i]:
+                    continue
+                req.time_stats.set_prefill_finished_time()
+                req.output_ids.append(0)
+                if not req.finished():
+                    # A guard call is one classification pass: it ends with the
+                    # dummy token whatever max_new_tokens the caller sent, or no
+                    # response would ever be streamed and the client would hang.
+                    req.request_finish(FINISH_LENGTH(length=len(req.output_ids)))
+                req.update_finish_state()
+
+                # Invariant: every token this call wants a label for was
+                # computed in this pass -- _compute_max_prefix_len enforces it
+                # by capping the prefix match, so this should never fire.  If it
+                # does, the missing labels cannot be produced, so end this one
+                # stream with an error instead of returning a short slice
+                # (silently fewer labels than tokens) or asserting (which killed
+                # the whole scheduler and every other stream with it).
+                if (
+                    req.return_logprob_len is not None
+                    and req.return_logprob_len > req.extend_len
+                ):
+                    msg = (
+                        f"guard stream {req.rid}: asked for labels of the last "
+                        f"{req.return_logprob_len} tokens but only "
+                        f"{req.extend_len} were computed this pass; "
+                        f"origin_len={len(req.origin_input_ids)}, "
+                        f"extra_key={req.extra_key!r}"
+                    )
+                    logger.error(msg)
+                    prepare_abort(req, msg, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    # Force the release path below: a stream that cannot answer
+                    # must not stay parked holding KV.
+                    req.resumable = False
+
+                if req.resumable and req.finished_reason is not None:
+                    # A resumable stream is paused, not done: its KV, tree lock
+                    # and req-pool row must survive until the next call with the
+                    # same rid re-admits this very Req object.
+                    kv_ops.append(partial(self._park_guard_stream, req))
+                elif req.finished():
+                    kv_ops.append(
+                        partial(self.request_retirer.release, req, checkpoint=True)
+                    )
+                    req.time_stats.set_completion_time()
+                else:
+                    kv_ops.append(partial(self._park_guard_stream, req))
+                if not req.resumable and self.stream_queue is not None:
+                    self.stream_queue.pop(req.rid, None)
+
         else:  # embedding or reward model
             if result.copy_done is not None:
                 result.copy_done.synchronize()
@@ -657,6 +784,7 @@ class SchedulerBatchResultProcessor:
                 self._reqs_still_in_batch(batch, still_in_batch_rows),
                 kv_ops,
                 skip_stream_req,
+                result=result if self.is_stream_guard else None,
             )
 
         can_run_cuda_graph = result.can_run_cuda_graph
