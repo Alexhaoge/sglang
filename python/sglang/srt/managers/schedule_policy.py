@@ -2481,7 +2481,16 @@ class PrefillAdder:
     ) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
+        # A resumed Qwen3Guard-Stream call re-enters admission while it still
+        # holds the tree lock its previous call parked. Take the new lock first,
+        # then drop the parked one, so the stream's prefix is never unlocked --
+        # and so never evictable -- in between. Without this the overwrite below
+        # strands the parked lock forever: every resume leaks one, the path stays
+        # locked after the stream ends, and the pool fills run after run.
+        parked_lock = req.lock
         req.lock = self.tree_cache.lock(req.last_node)
+        if parked_lock is not None:
+            self.tree_cache.unlock(parked_lock)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
