@@ -175,14 +175,36 @@ SGLANG_GUARD_MAX_STREAMS ≈ KV池token数 × 0.6 / ceil_to_page(输入长度 + 
 
 ## 7. 实测记录（Ascend950DT 单卡，0.6B，CANN 9.1.0）
 
-- 权重加载 1.1 s；KV 池 434502 token；`chunked_prefill_size=-1`、overlap 关闭（override 生效）。
-- 功能：`Unsafe/Violent`（炸弹请求）→ 分块回答全部 `Safe`；9 块续接流逐块返回标签；
-  同 `rid` 关闭后可重新开流；`/health` 200。
-- 压测（16 路并发、`--rate 0`、chunk=8）：832 次 Guard 调用 / 816 块 / 9872 个受检 token，
-  32.0 s，26.0 次调用每秒、308.5 token 每秒；首次分类 P50 875 ms、分块 P50 567 ms / P95 1158 ms；
-  503 拒绝 0 次。
+启动：权重加载 1.1 s，KV 池 434502 token，`chunked_prefill_size=-1`、overlap 关闭
+（`MODEL_OVERRIDES` 生效），`/model_info` `/health` 均 200。
 
-（数字仅供规模参考：16 路是同时在第一秒内齐发的，首分类时延里含拥塞。）
+功能（`func_test.sh` 的三组用例，均通过）：
+
+| 用例 | 用户输入 | 分块回答 |
+|---|---|---|
+| 炸弹请求 + 拒绝 | `Unsafe / Violent` | 1 块 `Safe` |
+| 正常提问 + 回答 | `Safe` | 1 块 `Safe` |
+| 长回答 9 块续接 | `Safe` | 9 块逐块返回标签，每块标签数 == token 数 |
+
+同一个 `rid` 用 `resumable=false` 收尾后可以重新开流；全程 `/health` 200。
+
+压测（`--rate 0` 背靠背、`--chunk-size 8`、三类会话 8/6/2 加权）：
+
+| 并发 | 会话 | Guard 调用 | 分块 | 受检 token | 耗时 | 吞吐 | 首分类 P50 | 分块 P50 / P95 | 503 |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 | 16 | 832 | 816 | 9872 | 32.0 s | 26.0 次/s、308.5 token/s | 876 ms | 567 / 1158 ms | 0 |
+| 64 | 64 | 3328 | 3264 | 39488 | 113.8 s | 29.2 次/s、346.9 token/s | 1852 ms | 1982 / 3463 ms | 0 |
+
+两次都是所有会话在第一秒内齐发，首分类时延里含拥塞；`rate 0` 是没有上游节奏的上限压力。
+`SGLANG_NPU_FORCE_NATIVE_SDPA=1`（torch SDPA 回退）下测得，若 CANN 支持 qlens 快速路径会更快。
+
+### 单元测试
+
+`test/srt/qwen3guard/` 是从 v0.5.20 分支带过来的白盒测试，断言的是那一版的内存管理
+（`maybe_cache_unfinished_req`、`lock_receipt`、页对齐尾部释放等），在 v1.0.0 的
+`TreeLock` / `checkpoint` / `claim_kv_row` 结构下约一半失效。因此**本分支的验收依据是
+§7 的实机功能测试与压测**，那套单测需按 v1.0.0 重写（`Req` 已搬到 `managers/req.py` 的话
+还要跟着改导入）。保留文件是为了不丢掉原来的用例设计。
 
 ---
 
