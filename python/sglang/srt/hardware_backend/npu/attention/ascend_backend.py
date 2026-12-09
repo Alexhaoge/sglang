@@ -419,6 +419,11 @@ class AscendAttnBackend(AttentionBackend):
                 in model_runner.model_config.hf_config.architectures
             ):
                 self.use_native_sdpa = True
+            # Some CANN/op builds reject the qlens fast path in forward_extend
+            # ("SelfAttentionOperation CreateOperation failed!"); the torch SDPA
+            # path is the fallback. Slower, but exact.
+            if get_bool_env_var("SGLANG_NPU_FORCE_NATIVE_SDPA", "False"):
+                self.use_native_sdpa = True
         self.native_attn = AscendTorchNativeAttnBackend()
         self.graph_metadata = {}
         self.max_context_len = model_runner.req_to_token_pool.max_context_len

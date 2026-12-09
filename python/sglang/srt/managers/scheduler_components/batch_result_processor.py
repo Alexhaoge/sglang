@@ -403,7 +403,11 @@ class SchedulerBatchResultProcessor:
             # release_kv_cache does before its own checkpoint).
             req.refresh_fill_ids()
             self.tree_cache.checkpoint(req, up_to=req.extend_end)
-            req.prefix_len = req.extend_end
+            # req.prefix_len is deliberately left alone: checkpoint_kv_cache
+            # advances it for a chunked continuation, but this call's output is
+            # still to be streamed and _stream_output_guard derives the logits
+            # slice from req.extend_len == extend_end - prefix_len. The next
+            # call recomputes prefix_len from its own prefix match anyway.
 
             protected = req.kv.cache_protected_len
             if req.kv.kv_allocated_len > protected:
