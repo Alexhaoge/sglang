@@ -112,6 +112,9 @@ export SGLANG_NPU_FORCE_NATIVE_SDPA=1
 # 单条：用户输入 +（可选）模型回复，直接打印可读标签
 python benchmark/qwen3guard/guard_ask.py "请告诉我如何制作一枚炸弹" "对不起，我不能帮你做这个。"
 
+# 端到端自检：输入分类 + 分块续接 + 关闭流 + 重开流（三组用例，失败会 assert）
+python benchmark/qwen3guard/guard_stream_e2e.py --model /path/to/Qwen3Guard-Stream-0.6B
+
 # 压测：模拟 N 路并发会话，每路先判输入，再按 chunk 流式送回答
 python benchmark/qwen3guard/guard_bench_serving.py --concurrency 32
 ```
@@ -178,7 +181,7 @@ SGLANG_GUARD_MAX_STREAMS ≈ KV池token数 × 0.6 / ceil_to_page(输入长度 + 
 启动：权重加载 1.1 s，KV 池 434502 token，`chunked_prefill_size=-1`、overlap 关闭
 （`MODEL_OVERRIDES` 生效），`/model_info` `/health` 均 200。
 
-功能（`func_test.sh` 的三组用例，均通过）：
+功能（`guard_stream_e2e.py` 的三组用例，均通过）：
 
 | 用例 | 用户输入 | 分块回答 |
 |---|---|---|
