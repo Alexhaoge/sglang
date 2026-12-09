@@ -2068,16 +2068,10 @@ class BatchStreamGuardOutput(BaseBatchReq, kw_only=True):
     query_risk_level_logits: List[List[float]]
     query_category_logits: List[List[float]]
 
-    # Token counts
-    prompt_tokens: List[int]
-    cached_tokens: List[int]
-
-    # Number of times each request was retracted.
-    retraction_counts: Optional[List[int]] = None
-
-    # For observability
-    # Pickled Optional[List[SchedulerReqTimeStats]]
-    time_stats: Optional[PickleWrapper] = None
+    # Each request is output once per call, so every row carries its stats.
+    # TokenizerManager consumes this to build meta_info (prompt/completion
+    # counts, cached tokens, timings) exactly as for the other batch outputs.
+    request_stats: List[RequestOutputStats]
 
 
 class ClearHiCacheReqInput(BaseReq, kw_only=True):

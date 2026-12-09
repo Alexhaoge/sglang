@@ -3369,9 +3369,111 @@ class Scheduler(
         tokens the caller wants logits for.
         """
         if recv_req.rid not in self.stream_queue:
+            # Admission control for NEW streams only.
+            #
+            # A streaming guard holds its KV between calls, and a paused stream
+            # is not in the running batch, so it cannot be retracted or
+            # preempted.  Once the pool is full every stream needs KV to move
+            # forward and none can be freed: the scheduler stops dead, with no
+            # crash, no traceback, and /health still answering.
+            #
+            # Refusing a new stream keeps the pool draining, because the streams
+            # already in flight can still finish and release. Resumed calls are
+            # never refused -- turning away a stream mid-conversation would
+            # strand the KV it already holds.
+            #
+            # Two gates, because they catch different things.
+            #
+            # A count cap on live streams. KV usage is a lagging signal: when N
+            # streams open in the same instant the pool still reads empty, every
+            # one of them is admitted, and only afterwards does usage climb past
+            # any threshold -- by then the damage is done and resumed calls are
+            # never refused. A cap on len(stream_queue) is checked at
+            # registration, so it holds against a burst.
+            #
+            # Defaults to max_running_requests: the operator already declared
+            # there how much concurrency this server is for, and for a guard the
+            # live streams are what that number means. Deriving it from
+            # context_len instead would size every stream at the longest
+            # conversation allowed rather than the ones actually sent, which caps
+            # far below what the pool really holds. Size it deliberately with
+            # SGLANG_GUARD_MAX_STREAMS when the conversation length is known:
+            # pool_tokens * 0.6 / ceil_to_page(input + output).
+            max_streams = os.environ.get("SGLANG_GUARD_MAX_STREAMS")
+            cap = int(max_streams) if max_streams else (self.max_running_requests or 0)
+            if cap > 0 and len(self.stream_queue) >= cap:
+                msg = (
+                    f"guard stream {recv_req.rid} refused: {len(self.stream_queue)} "
+                    f"streams already live, cap is {cap}. A stream holds its KV "
+                    f"from its first call to its last, so the pool must fit every "
+                    f"live conversation at once. Raise the cap with "
+                    f"SGLANG_GUARD_MAX_STREAMS or give the pool more room with "
+                    f"--mem-fraction-static."
+                )
+                logger.warning(msg)
+                prepare_abort(req, msg, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+                return req
+
+            # And a KV-usage gate, which catches what the count cap cannot:
+            # streams longer than the cap assumed, or a pool shared with
+            # something else. Lagging, but free to check.
+            #
+            # Usage here must mean KV that is actually held, the same quantity
+            # the scheduler logs as "token usage". Finished streams leave their
+            # prefixes in the radix tree as evictable cache, and the allocator
+            # reclaims that cache on demand, so it is free capacity, not load.
+            # Counting it as used makes a healthy cache look like a full pool:
+            # after one full run the tree holds ~98% of the pool, the log reads
+            # 0.65, and this gate refused every new stream.
+            limit = float(os.environ.get("SGLANG_GUARD_ADMIT_MAX_KV_USAGE", "0.90"))
+            free = (
+                self.token_to_kv_pool_allocator.available_size()
+                + self.tree_cache.evictable_size()
+            )
+            usage = 1.0 - free / max(self.max_total_num_tokens, 1)
+            if usage > limit:
+                msg = (
+                    f"guard stream {recv_req.rid} refused: KV usage "
+                    f"{usage:.2f} > {limit:.2f}. Streams hold their KV between "
+                    f"calls, so admitting more here would deadlock every stream "
+                    f"in flight. Retry shortly, lower SGLANG_GUARD_MAX_STREAMS, "
+                    f"or raise --mem-fraction-static. The threshold is "
+                    f"SGLANG_GUARD_ADMIT_MAX_KV_USAGE."
+                )
+                logger.warning(msg)
+                prepare_abort(req, msg, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+                return req
+
+            # Keep every stream on its own branch of the radix tree.
+            #
+            # Two streams can carry byte-identical text.  If they shared a
+            # branch, a resumed call could match a cached prefix that already
+            # covers the tokens it just sent -- those tokens would not be
+            # recomputed, and the classification logits exist only for tokens
+            # computed in this forward pass (KV is cached, head outputs are
+            # not).  The call would then return fewer labels than tokens, or
+            # trip the length check in _stream_output_guard.
+            #
+            # Namespacing by rid leaves intra-stream reuse (the whole point of
+            # `resumable`) untouched: a stream only ever matches the prefix it
+            # inserted itself, which ends at most at the previous call's last
+            # token, so every newly sent token is always recomputed.
+            req.extra_key = (
+                f"guard:{recv_req.rid}"
+                if req.extra_key is None
+                else f"{req.extra_key}|guard:{recv_req.rid}"
+            )
+            # The first call wants a label for every token it sent, so no prefix
+            # may be reused: _compute_max_prefix_len turns this into a cap of 0.
+            # Leaving it None would let a cached prefix swallow part of the
+            # prompt and silently return fewer labels than tokens.
+            req.return_logprob_len = len(req.origin_input_ids)
             self.stream_queue[recv_req.rid] = req
             return req
         existing_req = self.stream_queue[recv_req.rid]
+        # The paused lock handover lives in PrefillAdder._commit_prefill_admission:
+        # re-admission takes the new tree lock before unlocking the parked one, so
+        # the stream's prefix is never evictable between two calls.
         input_ids = recv_req.input_ids
         if (
             self.tokenizer is not None
@@ -3382,6 +3484,7 @@ class Scheduler(
         existing_req.origin_input_ids.extend(input_ids)
         existing_req.return_logprob_len = len(input_ids)
         existing_req.finished_reason = None
+        existing_req.finished_len = None
         existing_req.output_ids = array("q")
         existing_req.resumable = req.resumable
         return existing_req
@@ -3480,6 +3583,13 @@ class Scheduler(
 
             if self.is_stream_guard:
                 req = self.resume(recv_req, req)
+                if req.finished():
+                    # Admission refused this new stream: answer now and do not
+                    # queue. retire_unadmitted releases what the request holds
+                    # and streams the reason, so the client gets an error
+                    # instead of waiting forever.
+                    self.request_retirer.retire_unadmitted(req)
+                    return
 
             req.tokenizer = self.tokenizer
 
@@ -6374,6 +6484,15 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            # A parked Qwen3Guard-Stream call holds a row, a prefix in the tree
+            # and a tree lock but sits in no request list, so is_fully_idle() is
+            # true and the reset below would strand it. Drop the streams first;
+            # their clients simply start a new stream on the next call.
+            if self.stream_queue:
+                for req in list(self.stream_queue.values()):
+                    if req.kv.holds_kv:
+                        self.request_retirer.release(req, checkpoint=False)
+                self.stream_queue.clear()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
@@ -6636,6 +6755,15 @@ class Scheduler(
                     )
                 else:
                     req.request_finish(FINISH_ABORT())
+
+        # A parked Qwen3Guard-Stream call is finished and in no request list, so
+        # neither loop above can see it. Without this sweep its row, prefix and
+        # tree lock would be held until the server restarts.
+        if self.stream_queue:
+            for rid in [r for r in list(self.stream_queue) if recv_req.matches(r)]:
+                req = self.stream_queue.pop(rid)
+                logger.debug(f"Abort parked guard stream. {rid=}")
+                self.request_retirer.release(req, checkpoint=False)
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")

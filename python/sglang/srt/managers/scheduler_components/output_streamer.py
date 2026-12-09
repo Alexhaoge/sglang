@@ -391,49 +391,61 @@ class SchedulerOutputStreamer:
         """Send Qwen3Guard-Stream classification logits for this batch.
 
         The model emits one set of logits per prefill token, flat over the
-        whole batch.  Each request takes its own ``extend_range.length`` tokens
-        off the front; of those it keeps only the last ``return_logprob_len``,
-        which on a resumed call is just the tokens added since the last call.
+        whole batch.  Each request takes its own ``extend_len`` tokens off the
+        front; of those it keeps only the last ``return_logprob_len``, which on a
+        resumed call is just the tokens added since the last call.
         """
-        if result is None:
-            return
+        # result is None on the admission/abort path: no forward pass ran, so
+        # there are no logits.  Those requests still need a reply, otherwise the
+        # caller waits for a response that never comes.
+        abort_only = result is None
 
         rids = []
         http_worker_ipcs = []
         finished_reasons: List[BaseFinishReason] = []
-        prompt_tokens = []
-        cached_tokens = []
-        retraction_counts = []
-        time_stats = []
+        request_stats: List[RequestOutputStats] = []
 
         risk_level_logits = []
         category_logits = []
         query_risk_level_logits = []
         query_category_logits = []
 
-        risk_flat = result.risk_level_logits.tolist()
-        category_flat = result.category_logits.tolist()
-        query_risk_flat = result.query_risk_level_logits.tolist()
-        query_category_flat = result.query_category_logits.tolist()
+        if abort_only:
+            risk_flat = category_flat = query_risk_flat = query_category_flat = []
+        else:
+            risk_flat = result.risk_level_logits.tolist()
+            category_flat = result.category_logits.tolist()
+            query_risk_flat = result.query_risk_level_logits.tolist()
+            query_category_flat = result.query_category_logits.tolist()
 
         for req in reqs:
-            req_origin_len = req.extend_range.length
-            return_logprob_len = (
-                req.return_logprob_len
-                if req.return_logprob_len is not None
-                else req_origin_len
-            )
-            assert return_logprob_len <= req_origin_len
+            if abort_only:
+                if not req.finished():
+                    continue
+                req_origin_len = return_logprob_len = 0
+            else:
+                req_origin_len = req.extend_len
+                return_logprob_len = (
+                    req.return_logprob_len
+                    if req.return_logprob_len is not None
+                    else req_origin_len
+                )
+            # Should be impossible: _compute_max_prefix_len caps the match at the
+            # tokens this call needs labels for.  If it happens anyway,
+            # process_batch_result_prefill has already aborted the request --
+            # emit no labels rather than a short slice, which would silently hand
+            # back fewer labels than tokens.  An earlier version asserted here,
+            # which killed the scheduler process and every other stream with it.
+            if return_logprob_len > req_origin_len:
+                return_logprob_len = 0
             start = req_origin_len - return_logprob_len
 
             if req.finished():
+                record_send(req, "stream")
                 rids.append(req.rid)
                 http_worker_ipcs.append(req.http_worker_ipc)
                 finished_reasons.append(req.finished_reason.to_json())
-                prompt_tokens.append(len(req.origin_input_ids))
-                cached_tokens.append(req.cached_tokens)
-                retraction_counts.append(req.retraction_count)
-                time_stats.append(req.time_stats)
+                request_stats.append(self.build_request_stats(req))
 
             risk_level_logits.append(risk_flat[start:req_origin_len])
             category_logits.append(category_flat[start:req_origin_len])
@@ -454,10 +466,7 @@ class SchedulerOutputStreamer:
                 category_logits=category_logits,
                 query_risk_level_logits=query_risk_level_logits,
                 query_category_logits=query_category_logits,
-                prompt_tokens=prompt_tokens,
-                cached_tokens=cached_tokens,
-                retraction_counts=retraction_counts,
-                time_stats=wrap_as_pickle(time_stats),
+                request_stats=request_stats,
             )
         )
 
