@@ -3804,7 +3804,7 @@ class Scheduler(
             # with SGLANG_GUARD_MAX_STREAMS when the conversation length is
             # known:  pool_tokens * 0.6 / ceil_to_page(input + output).
             max_streams = os.environ.get("SGLANG_GUARD_MAX_STREAMS")
-            cap = int(max_streams) if max_streams else self.max_running_requests
+            cap = int(max_streams) if max_streams else (self.max_running_requests or 0)
             if cap > 0 and len(self.stream_queue) >= cap:
                 msg = (
                     f"guard stream {recv_req.rid} refused: {len(self.stream_queue)} "

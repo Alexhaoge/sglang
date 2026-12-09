@@ -32,7 +32,11 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    FINISH_MATCHED_TOKEN,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
@@ -718,6 +722,11 @@ class SchedulerBatchResultProcessor:
                     continue
                 req.time_stats.set_prefill_finished_time()
                 req.output_ids.append(0)
+                if not req.finished():
+                    # A guard call is one classification pass: it ends with the
+                    # dummy token whatever max_new_tokens the caller sent, or no
+                    # response would ever be streamed and the client would hang.
+                    req.request_finish(FINISH_LENGTH(length=len(req.output_ids)))
                 req.update_finish_state()
 
                 # Invariant: every token this call wants a label for was
