@@ -7304,6 +7304,15 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            # A parked Qwen3Guard-Stream call holds a row, a prefix in the tree
+            # and a tree lock but sits in no request list, so is_fully_idle() is
+            # true and the reset below would strand it. Drop the streams first;
+            # their clients simply start a new stream on the next call.
+            if self.stream_queue:
+                for req in list(self.stream_queue.values()):
+                    if req.kv.holds_kv:
+                        self.request_retirer.release(req, checkpoint=False)
+                self.stream_queue.clear()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
@@ -7570,6 +7579,15 @@ class Scheduler(
                     )
                 else:
                     req.request_finish(FINISH_ABORT())
+
+        # A parked Qwen3Guard-Stream call is finished and in no request list, so
+        # neither loop above can see it. Without this sweep its row, prefix and
+        # tree lock would be held until the server restarts.
+        if self.stream_queue:
+            for rid in [r for r in list(self.stream_queue) if recv_req.matches(r)]:
+                req = self.stream_queue.pop(rid)
+                logger.debug(f"Abort parked guard stream. {rid=}")
+                self.request_retirer.release(req, checkpoint=False)
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")

@@ -446,6 +446,10 @@ class SchedulerBatchResultProcessor:
         req.finished_len = None
         req.finished_output = None
 
+        # The dummy output token the guard appends makes the fill-id array lag
+        # output_ids; the tree keys the insert by token id, so rebuild it first
+        # (this is what release_kv_cache does before its own checkpoint).
+        req.refresh_fill_ids()
         self.tree_cache.checkpoint(req, up_to=req.extend_end)
         req.prefix_len = req.extend_end
 
@@ -458,10 +462,10 @@ class SchedulerBatchResultProcessor:
                 [(protected, req.kv.kv_allocated_len)],
                 rotation_base=req.kv_rotation_base,
             )
-            req.kv.kv_allocated_len = protected
-            # The rows above are gone, so nothing past the tree prefix is
-            # committed any more; the next call re-prefills it.
-            req.kv.kv_committed_len = min(req.kv.kv_committed_len, protected)
+            # truncate() clamps the allocated, committed and window lengths
+            # together; setting kv_allocated_len alone would leave the record
+            # claiming KV past the page we just freed.
+            req.kv.truncate(protected)
 
     def _flush_prefill(
         self,
@@ -725,13 +729,12 @@ class SchedulerBatchResultProcessor:
                 # the whole scheduler and every other stream with it).
                 if (
                     req.return_logprob_len is not None
-                    and req.extend_range is not None
-                    and req.return_logprob_len > req.extend_range.length
+                    and req.return_logprob_len > req.extend_len
                 ):
                     msg = (
                         f"guard stream {req.rid}: asked for labels of the last "
                         f"{req.return_logprob_len} tokens but only "
-                        f"{req.extend_range.length} were computed this pass; "
+                        f"{req.extend_len} were computed this pass; "
                         f"origin_len={len(req.origin_input_ids)}, "
                         f"extra_key={req.extra_key!r}"
                     )
