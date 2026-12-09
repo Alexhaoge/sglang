@@ -3881,19 +3881,9 @@ class Scheduler(
             self.stream_queue[recv_req.rid] = req
             return req
         existing_req = self.stream_queue[recv_req.rid]
-        # A paused stream holds one tree lock, taken by cache_unfinished_req
-        # when its previous call ended. This call is about to go through
-        # admission again: init_next_round_input overwrites last_node and
-        # _req_inc_lock_ref overwrites lock_receipt, after which the paused
-        # lock can never be released. Every resume leaked one lock, every
-        # stream's whole path stayed locked after it ended, and the pool
-        # filled run after run: token usage 0.98 with nothing running, then
-        # every new stream refused. Remember it so admission can hand it over.
-        if existing_req.kv.holds_kv and existing_req.last_node is not None:
-            existing_req.guard_parked_lock = (
-                existing_req.last_node,
-                existing_req.lock_receipt,
-            )
+        # The paused lock handover lives in PrefillAdder._commit_prefill_admission:
+        # re-admission takes the new tree lock before unlocking the parked one, so
+        # the stream's prefix is never evictable between two calls.
         input_ids = recv_req.input_ids
         if (
             self.tokenizer is not None
@@ -3904,7 +3894,13 @@ class Scheduler(
         existing_req.origin_input_ids.extend(input_ids)
         existing_req.return_logprob_len = len(input_ids)
         existing_req.finished_reason = None
+        existing_req.finished_len = None
         existing_req.output_ids = array("q")
+        # The fill-id array (origin + output, main's single source of truth for
+        # what to match and prefill) still carries the dummy token appended at
+        # park time and does not see the tokens just appended to the origin, so
+        # clear it and let init_next_round_input rebuild it.
+        existing_req.full_untruncated_fill_ids = array("q")
         existing_req.resumable = req.resumable
         return existing_req
 
@@ -4008,11 +4004,11 @@ class Scheduler(
             if self.is_stream_guard:
                 req = self.resume(recv_req, req)
                 if req.finished():
-                    # Admission refused: answer now, do not queue. result=None
-                    # tells the guard streamer there are no logits to slice.
-                    self.output_streamer.stream_output(
-                        [req], req.return_logprob, result=None
-                    )
+                    # Admission refused this new stream: answer now and do not
+                    # queue. retire_unadmitted releases what the request holds
+                    # (sampling-params slot, session, trace) and streams the
+                    # reason, so the client gets an error instead of waiting.
+                    self.request_retirer.retire_unadmitted(req)
                     return
 
             req.tokenizer = self.tokenizer
@@ -6561,7 +6557,7 @@ class Scheduler(
         elif self.is_stream_guard:
             # Overlap scheduling is forced off for this architecture
             # (MODEL_OVERRIDES), so only the synchronous path can be reached.
-            resolve_forward_inputs(batch, self.future_map)
+            self.resolve_forward_inputs(batch, self.future_map)
             ret = self.tp_worker.forward_stream_guard(batch)
         else:  # embedding or reward model
             if get_schedule().launches_before_result:

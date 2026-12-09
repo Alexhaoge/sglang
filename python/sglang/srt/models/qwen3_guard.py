@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from sglang.srt.distributed import get_pp_group
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
@@ -23,8 +24,6 @@ Qwen3GuardModelConfig = None
 logger = logging.getLogger(__name__)
 _is_flashinfer_available = is_flashinfer_available()
 _is_cuda = is_cuda()
-
-from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
 
 class Qwen3ForGuardModel(nn.Module):
@@ -63,7 +62,11 @@ class Qwen3ForGuardModel(nn.Module):
 
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
-        self.norm_class = Qwen3MoeRMSNorm
+        # The checkpoint's head norm is a plain RMSNorm on the guard inner size
+        # (the HF reference uses Qwen3RMSNorm). SGLang's own RMSNorm is the same
+        # math with the same `weight` parameter, and avoids depending on a
+        # transformers-internal module path that moves between releases.
+        self.norm_class = RMSNorm
 
         self.risk_level_category_pre = nn.Linear(
             config.hidden_size, config.guard_inner_size, bias=False

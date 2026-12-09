@@ -415,6 +415,54 @@ class SchedulerBatchResultProcessor:
             if row_still_in_batch
         ]
 
+    def _park_guard_stream(self, req: Req) -> None:
+        """Pause a resumable Qwen3Guard-Stream call at the end of its pass.
+
+        A paused stream is not done: the next call with the same rid re-sends the
+        whole conversation plus the tokens produced since, and must find this
+        stream's KV, tree lock and req-pool row still in place. So this is the
+        chunked-prefill treatment, not the release treatment:
+
+        * leave the owner list -- a parked stream is neither queued nor running,
+          and the idle leak invariant skips this architecture (see
+          ``Scheduler.init_invariant_checker``);
+        * drop the per-call finish state, so the tree takes the insert as an
+          unfinished checkpoint instead of a final one (a finished request's
+          insert hands its component state to the tree and frees the rest);
+        * checkpoint the computed prefix into the radix tree, which moves this
+          request's tree lock onto the node the insert ended on and frees the
+          slots the tree now owns;
+        * release the trailing partial page the tree could not take.  A chunked
+          prefill keeps that page in the row and lets the next chunk of the same
+          prefill reuse it through ``req.prefix_indices``, but a resumed call
+          re-enters ``init_next_round_input``, which overwrites ``prefix_indices``
+          from ``match_prefix`` -- so the tail is orphaned and nothing ever frees
+          it.  At page size 128 that is up to a page per call; the next call
+          re-prefills those tokens either way, so freeing costs no extra compute.
+        """
+        self.request_retirer.settle_output(req)
+
+        req.finished_reason = None
+        req.finished_len = None
+        req.finished_output = None
+
+        self.tree_cache.checkpoint(req, up_to=req.extend_end)
+        req.prefix_len = req.extend_end
+
+        protected = req.kv.cache_protected_len
+        if req.kv.kv_allocated_len > protected:
+            # ``protected`` is page-aligned (it is the length of the tree-owned
+            # prefix), so this never frees a page the tree still owns.
+            self.tree_cache.free_kv_row(
+                req.kv,
+                [(protected, req.kv.kv_allocated_len)],
+                rotation_base=req.kv_rotation_base,
+            )
+            req.kv.kv_allocated_len = protected
+            # The rows above are gone, so nothing past the tree prefix is
+            # committed any more; the next call re-prefills it.
+            req.kv.kv_committed_len = min(req.kv.kv_committed_len, protected)
+
     def _flush_prefill(
         self,
         batch: ScheduleBatch,
