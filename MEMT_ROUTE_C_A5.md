@@ -6,7 +6,7 @@ model on Ascend 950 (A5).  It is a verification/usage note only: **no SGLang
 source file is modified by the integration and this branch adds no code**.
 The integration lives in the MemT-1.0 plugin repository, branch
 [`a5/route-c-memt`](https://github.com/Alexhaoge/MemT-1.0/tree/a5/route-c-memt)
-(tip `c68a742dc1c735f208b4d7446a10ecfd4a3a6c0e`).
+(tip `35a556b9040129b968cd9cd1303366c52bad4a58`).
 
 ## What route C does
 
@@ -264,7 +264,7 @@ mxfp8`, same BF16 memory): mechanism PASS.**
 
 MemT-1.0 plugin branch `a5/route-c-memt`
 (<https://github.com/Alexhaoge/MemT-1.0/tree/a5/route-c-memt>, tip
-`c68a742dc1c735f208b4d7446a10ecfd4a3a6c0e`):
+`35a556b9040129b968cd9cd1303366c52bad4a58`):
 
 * `inference/README_ROUTE_C.md` - route-C modes, launch, environment reference,
   verified record.
@@ -283,3 +283,82 @@ MemT-1.0 plugin branch `a5/route-c-memt`
 SGLang is used unmodified at commit `85f2e2f55` (A5 image above).  Issues found
 in this integration should be fixed in the MemT plugin repository; nothing in
 this branch changes SGLang behavior.
+
+## Round 2 (2026-12-26 05:08–06:10 GMT+8): accuracy/performance and BF16 feasibility
+
+Same 8x Ascend 950DT node, SGLang `1.0.2.dev826+g85f2e2f55`.  Full numbers,
+methods, raw artifacts and caveats are in the MemT plugin repository:
+[`inference/docs/ascend_a5_eval_bf16.md`](https://github.com/Alexhaoge/MemT-1.0/blob/a5/route-c-memt/inference/docs/ascend_a5_eval_bf16.md)
+(branch `a5/route-c-memt`, tip `35a556b9040129b968cd9cd1303366c52bad4a58`).
+
+### C-a full-model accuracy vs native baseline
+
+8 fixed prompts, greedy `max_new_tokens=32`, `return_logprob=True`,
+`logprob_start_len=0`, `routed_dp_rank=0`; same official tokenizer; prompt ids
+identical 8/8 (142 tokens); both sides produce 32 output tokens.
+
+| Metric | Result |
+| --- | --- |
+| prompt token ids identical | **8/8** |
+| greedy output ids fully identical | **1/8** prompts |
+| token agreement (all aligned positions) | **67/256 = 26.17%** |
+| output common-prefix length | 65/256 = 25.39% |
+| input logprobs (n=134) overall rel L2 | **5.90%** (> 5%) |
+| output logprobs, common prefix (n=65) overall rel L2 | **14.73%** (> 5%); max abs 0.4875 |
+
+**Verdict: does not pass the POC-like thresholds** (logprob relative L2 < 5%,
+token agreement >= 99%) in the current C-a configuration.  This is C-a
+(official DSV4 FP8/FP4 backbone + BF16 memory, graphs disabled, zero-state
+hooks) vs the native baseline (graphs on); it is **not** a C-b
+MXFP8-vs-BF16 accuracy result and not a MemT quality evaluation.  Differences
+exist from the first generated token (first token same on 7/8 prompts), so an
+ablation is needed to separate graph/eager numerics, zero-state memory hooks,
+the 20-layer `wo_a` BF16 shadow and scheduling/KV differences.  (Round 1 showed
+that within the same C-a server, a zero-state MemT query equals a plain request
+ids+logprobs with max diff 0.0.)
+
+### C-a performance vs native baseline
+
+| Case | Baseline mean | C-a mean | Baseline tok/s | C-a tok/s |
+| --- | --- | --- | --- | --- |
+| `short_seq_32` (5 runs) | 0.793 s | **8.709 s** | 40.37 | **3.67** |
+| `medium_seq_64` (3 runs) | 2.226 s | **18.034 s** | 30.31 | **3.55** |
+| `medium_conc4_64` (4 workers x 2) | wall 4.904 s | **wall 139.724 s** | aggregate **104.4** | aggregate **3.664** |
+
+Short is ~11x slower, medium ~8.1x, concurrency-4 aggregate ~28.5x lower.
+C-a ran with graphs disabled, pure-torch memory ops and serial admission
+(`running-req=1`); baseline used graphs and batch-4 decode.  Attribution mixes
+several factors (no ablation); the current C-a prototype is far from
+production throughput/latency.
+
+### BF16 backbone feasibility (reduced-layer)
+
+* **Full 43-layer BF16 + memory: not feasible on 8x96 GiB.**  Header-based
+  estimate (not an actual OOM run): ~**87.41 GiB/rank** resident
+  (lm_head-replicated basis; 86.42 GiB DP-sharded), leaving only 4.3–5.3 GiB
+  of the 91.75 GiB usable before KV cache, activations, communication and
+  temporary buffers.
+* **Reduced 5-layer model (layers 0..4, memory layer 4 only), BF16 + memory:
+  PASS (feasibility only).**  8 ranks loaded the BF16 backbone in
+  3.68–4.07 s (`mem usage=14.04 GB/rank`); `INSTALLED memory tensors=15
+  layers=1 wo_a_dtype=torch.bfloat16 shadow=None(0 layers) quant_config=None
+  pool_bytes=134217728`; health 200; `q0 -> commit:16 -> q1` succeeded; rank-0
+  evidence `mem_read` 9 (4 non-zero, max 2.890625), `inject` 19 (4 non-zero,
+  max delta **1.3681640625**), q0/q1 logprob max |delta| 0.2587.
+* **Reduced-layer MXFP8 vs BF16** (same 5-layer shim, 4 raw token-id prompts,
+  greedy 16 tokens): token agreement **22/64 = 34.375%** (exact 1/4); logprob
+  rel L2 (all positions) **0.6866** (RMS abs 0.949); token-agreeing positions
+  rel L2 0.1398; BF16 mean 0.6325 s / **25.30 tok/s** vs MXFP8 mean 0.6780 s /
+  **23.60 tok/s** (batch 1, single pass, no steady-state warmup).
+* **Boundaries:** the 5-layer truncated model is not a usable full model; the
+  numbers are feasibility/sensitivity checks, **not** full 43-layer BF16 or
+  MXFP8 accuracy/performance results.  Full C-b (43-layer online MXFP8)
+  accuracy/performance was not re-run in round 2 (the local 537 GB copy had
+  been cleaned; NFS bandwidth did not fit the window).
+
+**Takeaway:** the round-1 mechanism verification (mounting, read/write,
+injection) stands, but the current C-a configuration fails the POC-like
+accuracy thresholds and is 8–28x slower than the native baseline; full BF16 is
+infeasible on this node and the reduced-layer results are feasibility only.
+Further work needs accuracy ablation, graph/kernel/performance work and a
+full-model C-b evaluation.
