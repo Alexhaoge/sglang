@@ -32,11 +32,6 @@ def _validate_rollout() -> None:
         raise ValueError("Use --kv-cache-dtype bfloat16 with DeepSeek-V4 BF16")
     if moe.moe_a2a_backend not in (None, "none", "ascend_ops"):
         raise ValueError("Use BF16 dispatch via --moe-a2a-backend none or ascend_ops")
-    if moe.moe_a2a_backend == "ascend_ops":
-        from sglang.srt.layers.moe.utils import AscendOpsConfig
-
-        if AscendOpsConfig.from_json_str(moe.moe_ascend_ops_config).uses_fused_op:
-            raise ValueError("The A5 fused_op transport requires quantized experts")
     if (
         get_exec().kernel.enable_deepseek_v4_fp4_indexer
         or envs.SGLANG_DSV4_FP4_DEQUANT.get()

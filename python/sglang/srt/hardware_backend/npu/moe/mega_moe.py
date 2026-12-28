@@ -192,16 +192,33 @@ def prepare_arch35_workspace(model, device) -> None:
     )
     from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
         NPUW4A4MXFP4MoEMethod,
+        NPUUnquantMoEMethod,
     )
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 
     for layer in model.modules():
         dispatcher = getattr(layer, "dispatcher", None)
-        if (
+        if not (
             isinstance(dispatcher, AscendOpsDispatcher)
             and dispatcher.ep_group is group
-            and isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod)
         ):
+            continue
+        kernel = getattr(layer, "w2_kernel", None)
+        if isinstance(kernel, NPUUnquantMoEMethod):
+            buffer = _get_symm_buffer(
+                torch.device(device),
+                layer.moe_runner_config,
+                group,
+                dispatcher._fused_buffer_capacity,
+                dispatcher.top_k,
+                0,
+                None,
+            )
+            size = getattr(buffer, "ccl_buffer_size", None)
+            if size is not None:
+                logger.info("Arch35 BF16 MegaMoE provider buffer: %d bytes", size)
+            return
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
                 raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
@@ -581,6 +598,13 @@ def run_mega_moe(
             weight_types = {"weight1_type": fp4, "weight2_type": fp4}
             if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
                 quant_dtype = fp4
+    elif is_arch35 and isinstance(kernel, NPUUnquantMoEMethod):
+        if type(layer.w13_kernel) is not type(kernel):
+            raise ValueError("arch35 MegaMoE requires homogeneous W13/W2 weight formats")
+        quant_mode, quant_dtype = 0, None
+        w13 = [layer.w13_weight]
+        w2 = [layer.w2_weight]
+        s13 = s2 = b13 = b2 = None
     elif not is_arch35 and isinstance(
         kernel, (NPUUnquantMoEMethod, NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
     ):
