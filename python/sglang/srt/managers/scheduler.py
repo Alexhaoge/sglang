@@ -964,6 +964,12 @@ class Scheduler(
             self.rust_server.set_startup_time(self.startup_time)
 
     def maybe_init_hccl_dp_prewarm(self) -> None:
+        if os.environ.get("MEMT_SKIP_HCCL_DP_PREWARM", "0") in (
+            "1",
+            "true",
+            "True",
+        ):
+            return
         if not (
             _is_npu
             and is_deepseek_v4(self.tp_worker.model_runner.model_config.hf_config)

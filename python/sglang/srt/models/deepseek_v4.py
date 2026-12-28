@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -5850,7 +5851,10 @@ class DeepseekV4ForCausalLM(
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        _loader_workers = os.environ.get("SGLANG_WEIGHT_LOADER_MAX_WORKERS")
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=int(_loader_workers) if _loader_workers else None
+        ) as executor:
             futures = []
             weight_names = []
             for name, loaded_weight in weights:
