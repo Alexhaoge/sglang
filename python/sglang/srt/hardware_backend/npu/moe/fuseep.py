@@ -49,9 +49,9 @@ def forward_fuseep(
         topk_idx=topk_output.topk_ids,
         topk_weights=topk_output.topk_weights,
         gmm1_permuted_weight=layer.w13_weight,
-        gmm1_permuted_weight_scale=layer.w13_weight_scale,
+        gmm1_permuted_weight_scale=getattr(layer, "w13_weight_scale", None),
         gmm2_weight=layer.w2_weight,
-        gmm2_weight_scale=layer.w2_weight_scale,
+        gmm2_weight_scale=getattr(layer, "w2_weight_scale", None),
         num_max_dispatch_tokens_per_rank=(
             envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         ),
